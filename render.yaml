@@ -1,0 +1,68 @@
+services:
+  - type: web
+    name: lumiraptors-chatbot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: META_GRAPH_API_VERSION
+        value: v27.0
+      - key: INSTAGRAM_GRAPH_BASE_URL
+        value: https://graph.instagram.com
+      - key: LLM_PROVIDER
+        value: google_genai
+      - key: LLM_MODEL
+        value: gemini-3.5-flash-lite
+      - key: HANDOVER_AUTO_RESUME_HOURS
+        value: "12"
+      - key: SUPPORT_PHONE
+        value: "+91 9196047377"
+      - key: SUPPORT_EMAIL
+        value: "support@lumiraptors.com"
+      - key: WHATSAPP_TEMPLATE_LANG
+        value: en
+      - key: WA_TPL_BOOKING_CONFIRMED
+        value: lumiraptors_booking_confirmed
+      - key: WA_TPL_BOOKING_REMINDER
+        value: lumiraptors_booking_reminder
+      - key: WA_TPL_BOOKING_RESCHEDULED
+        value: lumiraptors_booking_rescheduled
+      - key: WA_TPL_BOOKING_CANCELLED
+        value: lumiraptors_booking_cancelled
+      - key: REMINDER_HOURS_BEFORE
+        value: "1"
+      - key: REMINDER_REPEAT_HOURS
+        value: "24"
+      - key: META_VERIFY_TOKEN
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: INSTAGRAM_APP_SECRET
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: INSTAGRAM_ACCESS_TOKEN
+        sync: false
+      - key: INSTAGRAM_USER_ID
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON_B64
+        sync: false
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GOOGLE_CALENDAR_ID
+        sync: false
