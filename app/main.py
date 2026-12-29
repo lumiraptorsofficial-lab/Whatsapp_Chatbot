@@ -125,6 +125,12 @@ def create_app(
                 )
                 if db is not None:
                     active_persistence = PersistenceService(db=db, sheets_client=sheets)
+            else:
+                sheets = (
+                    GoogleSheetsClient(resolved_settings)
+                    if resolved_settings.google_sheet_id.strip()
+                    else None
+                )
 
             if db is not None:
                 try:
@@ -134,6 +140,7 @@ def create_app(
                         http_client=client,
                         echo_tracker=echo_tracker,
                         alert_callback=_send_alert,
+                        sheets_client=sheets,
                     )
                     reminder_service.start()
                     await reminder_service.catch_up_on_startup()

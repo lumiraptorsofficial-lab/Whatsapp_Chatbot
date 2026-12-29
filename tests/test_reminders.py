@@ -424,3 +424,198 @@ async def test_repeat_hours_zero_disables_daily_but_keeps_final_one_hour() -> No
 
     await client.aclose()
     db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reminder_sweep_syncs_all_sheet_bookings_updates_kl_and_logs_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    class _FakeReminderSheets:
+        def __init__(self, rows: list[dict[str, str]]) -> None:
+            self.rows = rows
+            self.updates: list[dict[str, Any]] = []
+
+        async def fetch_booking_rows(self) -> list[dict[str, str]]:
+            return [dict(r) for r in self.rows]
+
+        async def update_booking_reminder_columns(
+            self,
+            booking_id: str,
+            last_daily_reminder_at: str | None = None,
+            one_hour_reminder_sent: bool | None = None,
+        ) -> bool:
+            self.updates.append(
+                {
+                    "booking_id": booking_id,
+                    "last_daily_reminder_at": last_daily_reminder_at,
+                    "one_hour_reminder_sent": one_hour_reminder_sent,
+                }
+            )
+            for row in self.rows:
+                if row["booking_id"] == booking_id:
+                    if last_daily_reminder_at is not None:
+                        row["last_daily_reminder_at"] = last_daily_reminder_at
+                    if one_hour_reminder_sent is not None:
+                        row["one_hour_reminder_sent"] = "true" if one_hour_reminder_sent else "false"
+                    return True
+            return False
+
+    # Now: 29 Dec 2026 18:30 IST (13:00 UTC). Sheet has 6 confirmed future bookings + 1 cancelled.
+    now = datetime(2026, 12, 29, 13, 0, tzinfo=timezone.utc)
+    fake_sheets = _FakeReminderSheets(
+        [
+            {
+                "updated_at": "2026-12-27 10:00 IST",  # >24h ago -> daily due!
+                "booking_id": "LR-B01",
+                "event_id": "ev-1",
+                "platform": "whatsapp",
+                "chat_id": "919800000001",
+                "customer_name": "A1",
+                "phone": "+919800000001",
+                "service": "Website Development",
+                "slot_ist": "30 Dec 2026 at 11:00 AM IST",
+                "status": "confirmed",
+                "last_daily_reminder_at": "",
+                "one_hour_reminder_sent": "false",
+            },
+            {
+                "updated_at": "2026-12-29 16:00 IST",  # <24h ago -> waiting cooldown
+                "booking_id": "LR-B02",
+                "event_id": "ev-2",
+                "platform": "whatsapp",
+                "chat_id": "919800000002",
+                "customer_name": "A2",
+                "phone": "+919800000002",
+                "service": "AI Automation",
+                "slot_ist": "30 Dec 2026 at 2:00 PM IST",
+                "status": "confirmed",
+                "last_daily_reminder_at": "",
+                "one_hour_reminder_sent": "false",
+            },
+            {
+                "updated_at": "2026-12-27 10:00 IST",  # within 1h -> final 1h due!
+                "booking_id": "LR-B03",
+                "event_id": "ev-3",
+                "platform": "whatsapp",
+                "chat_id": "919800000003",
+                "customer_name": "A3",
+                "phone": "+919800000003",
+                "service": "Video Editing",
+                "slot_ist": "29 Dec 2026 at 7:15 PM IST",
+                "status": "confirmed",
+                "last_daily_reminder_at": "2026-12-28T10:00:00+00:00",
+                "one_hour_reminder_sent": "false",
+            },
+            {
+                "updated_at": "2026-12-27 10:00 IST",  # already sent daily 2h ago
+                "booking_id": "LR-B04",
+                "event_id": "ev-4",
+                "platform": "whatsapp",
+                "chat_id": "919800000004",
+                "customer_name": "A4",
+                "phone": "+919800000004",
+                "service": "Research",
+                "slot_ist": "01 Jan 2027 at 11:00 AM IST",
+                "status": "confirmed",
+                "last_daily_reminder_at": "2026-12-29T11:00:00+00:00",
+                "one_hour_reminder_sent": "false",
+            },
+            {
+                "updated_at": "2026-12-27 10:00 IST",  # already sent 1h flag in Sheet
+                "booking_id": "LR-B05",
+                "event_id": "ev-5",
+                "platform": "whatsapp",
+                "chat_id": "919800000005",
+                "customer_name": "A5",
+                "phone": "+919800000005",
+                "service": "Outreach",
+                "slot_ist": "29 Dec 2026 at 7:00 PM IST",
+                "status": "confirmed",
+                "last_daily_reminder_at": "",
+                "one_hour_reminder_sent": "true",
+            },
+            {
+                "updated_at": "2026-12-29 17:00 IST",  # <24h since creation
+                "booking_id": "LR-B06",
+                "event_id": "ev-6",
+                "platform": "whatsapp",
+                "chat_id": "919800000006",
+                "customer_name": "A6",
+                "phone": "+919800000006",
+                "service": "Graphic Designing",
+                "slot_ist": "02 Jan 2027 at 12:00 PM IST",
+                "status": "confirmed",
+                "last_daily_reminder_at": "",
+                "one_hour_reminder_sent": "false",
+            },
+            {
+                "updated_at": "2026-12-27 10:00 IST",  # cancelled -> skipped completely
+                "booking_id": "LR-CANC",
+                "event_id": "ev-c",
+                "platform": "whatsapp",
+                "chat_id": "919800000099",
+                "customer_name": "C",
+                "phone": "+919800000099",
+                "service": "Research",
+                "slot_ist": "01 Jan 2027 at 3:00 PM IST",
+                "status": "cancelled",
+                "last_daily_reminder_at": "",
+                "one_hour_reminder_sent": "false",
+            },
+        ]
+    )
+
+    # Empty DB simulates a fresh Render restart without prior rows!
+    db = _make_db()
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    client = _mock_http(recorded)
+
+    svc = ReminderService(
+        settings=_make_settings(reminder_hours_before="1", reminder_repeat_hours=24.0),
+        db=db,
+        http_client=client,
+        clock=lambda: now,
+        use_scheduler=False,
+        sheets_client=fake_sheets,
+    )
+
+    with caplog.at_level(logging.INFO):
+        sent = await svc.process_due_reminders()
+        sent_again = await svc.process_due_reminders()
+
+    assert sent == 2  # LR-B01 (daily due) and LR-B03 (final 1h due)
+    assert sent_again == 0  # zero duplicates!
+    assert "future_bookings=6 sent=2" in caplog.text
+    for bid in ("LR-B01", "LR-B02", "LR-B03", "LR-B04", "LR-B05", "LR-B06"):
+        assert f"Reminder check booking_id={bid}" in caplog.text
+    assert "reason=daily_due" in caplog.text
+    assert "reason=final_1h_due" in caplog.text
+    assert "reason=already_sent_final_1h" in caplog.text
+    assert "reason=waiting_first_daily_remaining=" in caplog.text
+    assert "reason=daily_cooldown_remaining=" in caplog.text
+
+    # Verify Sheet columns K & L were updated
+    assert fake_sheets.rows[0]["last_daily_reminder_at"] == now.isoformat()
+    assert fake_sheets.rows[2]["one_hour_reminder_sent"] == "true"
+
+    # Restart simulation: brand-new empty DB reading the updated Sheet sends ZERO duplicates!
+    db2 = _make_db()
+    recorded2: list[tuple[str, dict[str, Any]]] = []
+    client2 = _mock_http(recorded2)
+    svc2 = ReminderService(
+        settings=_make_settings(reminder_hours_before="1", reminder_repeat_hours=24.0),
+        db=db2,
+        http_client=client2,
+        clock=lambda: now,
+        use_scheduler=False,
+        sheets_client=fake_sheets,
+    )
+    assert await svc2.process_due_reminders() == 0
+    assert recorded2 == []
+
+    await client.aclose()
+    await client2.aclose()
+    db.dispose()
+    db2.dispose()
