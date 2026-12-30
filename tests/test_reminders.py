@@ -619,3 +619,279 @@ async def test_reminder_sweep_syncs_all_sheet_bookings_updates_kl_and_logs_reaso
     await client2.aclose()
     db.dispose()
     db2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_custom_reminder_template_name_and_lang_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.messaging import send_whatsapp_template
+
+    monkeypatch.setenv("WHATSAPP_REMINDER_TEMPLATE_NAME", "custom_booking_alert")
+    monkeypatch.setenv("WHATSAPP_REMINDER_TEMPLATE_LANG", "en_US")
+    monkeypatch.setenv("WA_TPL_BOOKING_REMINDER", "legacy_ignored_name")
+    monkeypatch.setenv("WHATSAPP_TEMPLATE_LANG", "hi")
+    settings = Settings(
+        _env_file=None,
+        whatsapp_access_token="wa-token",
+        whatsapp_phone_number_id="12345",
+        meta_graph_api_version="v27.0",
+    )
+
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    db = _make_db()
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    client = _mock_http(recorded)
+
+    # Direct send_whatsapp_template defaults to WHATSAPP_REMINDER_TEMPLATE_NAME & LANG
+    await send_whatsapp_template(
+        client=client,
+        settings=settings,
+        to="919876543210",
+        body_parameters=["Aarav", "Web", "31 Dec 2026", "3:00 PM", "LR-CUSTOM"],
+    )
+    assert recorded[0][1]["template"]["name"] == "custom_booking_alert"
+    assert recorded[0][1]["template"]["language"]["code"] == "en_US"
+
+    # ReminderService outside 24h window also uses WHATSAPP_REMINDER_TEMPLATE_NAME & LANG
+    _seed_booking(
+        db,
+        "LR-TPLENV",
+        "whatsapp",
+        "919876543299",
+        "+919876543299",
+        now + timedelta(minutes=45),
+        created_at=now - timedelta(days=2),
+    )
+    _seed_last_msg(db, "whatsapp", "919876543299", now - timedelta(hours=30))
+    svc = ReminderService(
+        settings=settings,
+        db=db,
+        http_client=client,
+        clock=lambda: now,
+        use_scheduler=False,
+    )
+    assert await svc.send_booking_notification("LR-TPLENV", "remind_1h", "slot-tpl") is True
+    assert recorded[1][1]["type"] == "template"
+    assert recorded[1][1]["template"]["name"] == "custom_booking_alert"
+    assert recorded[1][1]["template"]["language"]["code"] == "en_US"
+
+    await client.aclose()
+    db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_template_404_132001_alerts_once_backs_off_and_retries_after_backoff_or_24h_reopen() -> None:
+    t0 = datetime(2026, 12, 30, 10, 0, tzinfo=timezone.utc)
+    current_time = [t0]
+    start_dt = t0 + timedelta(days=2)  # 48h away (daily reminders due)
+
+    db = _make_db()
+    _seed_booking(
+        db,
+        "LR-404BK",
+        "whatsapp",
+        "919811112222",
+        "+919811112222",
+        start_dt,
+        created_at=t0 - timedelta(days=2),
+    )
+    _seed_last_msg(db, "whatsapp", "919811112222", t0 - timedelta(hours=30))
+
+    meta_calls: list[dict[str, Any]] = []
+    meta_status = [404]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        meta_calls.append(body)
+        if meta_status[0] == 404:
+            return httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "message": "Template name does not exist in the translation",
+                        "code": 132001,
+                    }
+                },
+            )
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(meta_calls)}"}]})
+
+    alerts: list[tuple[str, str, str, str, bool]] = []
+
+    async def capture_alert(cat: str, plat: str, cid: str, detail: str, hint: bool) -> None:
+        alerts.append((cat, plat, cid, detail, hint))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = ReminderService(
+            settings=_make_settings(reminder_hours_before="1", reminder_repeat_hours=24.0),
+            db=db,
+            http_client=client,
+            clock=lambda: current_time[0],
+            alert_callback=capture_alert,
+            use_scheduler=False,
+        )
+
+        # Sweep 1 (T0): HTTP 404 / #132001 -> 1 Telegram alert, backoff set for 6h
+        assert await svc.process_due_reminders() == 0
+        assert len(meta_calls) == 1
+        assert len(alerts) == 1
+        assert "132001" in alerts[0][3]
+
+        # Sweeps at +15m, +30m, +5h45m: backed off -> 0 extra Meta calls, 0 extra alerts
+        for delta in (
+            timedelta(minutes=15),
+            timedelta(minutes=30),
+            timedelta(hours=5, minutes=45),
+        ):
+            current_time[0] = t0 + delta
+            assert await svc.process_due_reminders() == 0
+        assert len(meta_calls) == 1
+        assert len(alerts) == 1
+
+        # Sweep at +6h: backoff expired -> retries Meta template; still 404 -> NO duplicate alert!
+        current_time[0] = t0 + timedelta(hours=6)
+        assert await svc.process_due_reminders() == 0
+        assert len(meta_calls) == 2
+        assert len(alerts) == 1
+
+        # Customer messages again at +6h15m -> reopens 24h window -> retries immediately as free-form text!
+        current_time[0] = t0 + timedelta(hours=6, minutes=15)
+        meta_status[0] = 200
+        with db.session() as sess:
+            session_rec = sess.execute(
+                __import__("sqlalchemy")
+                .select(ChatSessionRecord)
+                .where(ChatSessionRecord.chat_id == "919811112222")
+            ).scalar_one()
+            session_rec.last_customer_msg_at = current_time[0] - timedelta(minutes=5)
+
+        assert await svc.process_due_reminders() == 1
+        assert len(meta_calls) == 3
+        assert meta_calls[-1]["type"] == "text"
+        assert len(alerts) == 1
+
+    db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rescheduled_booking_updates_sheet_col_l_and_logs_error_on_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from unittest.mock import MagicMock
+    from app.sheets_client import GoogleSheetsClient, SheetsAPIError
+
+    # 1) End-to-end ReminderService sweep updates column L="true" for a rescheduled booking
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    sheet_rows = [
+        {
+            "updated_at": "2026-12-28 10:00 IST",
+            "booking_id": "LR-RSCH1",
+            "event_id": "ev-r1",
+            "platform": "whatsapp",
+            "chat_id": "919800001111",
+            "customer_name": "Riya",
+            "phone": "+919800001111",
+            "service": "Website Development",
+            "slot_ist": "30 Dec 2026 at 6:15 PM IST",  # 45 min after 12:00 UTC (17:30 IST)
+            "status": "rescheduled",
+            "last_daily_reminder_at": "",
+            "one_hour_reminder_sent": "false",
+        }
+    ]
+
+    class _FakeSheets:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None, bool | None]] = []
+
+        async def fetch_booking_rows(self) -> list[dict[str, str]]:
+            return [dict(r) for r in sheet_rows]
+
+        async def update_booking_reminder_columns(
+            self,
+            booking_id: str,
+            last_daily_reminder_at: str | None = None,
+            one_hour_reminder_sent: bool | None = None,
+        ) -> bool:
+            self.calls.append((booking_id, last_daily_reminder_at, one_hour_reminder_sent))
+            for r in sheet_rows:
+                if r["booking_id"] == booking_id:
+                    if last_daily_reminder_at is not None:
+                        r["last_daily_reminder_at"] = last_daily_reminder_at
+                    if one_hour_reminder_sent is not None:
+                        r["one_hour_reminder_sent"] = "true" if one_hour_reminder_sent else "false"
+                    return True
+            return False
+
+    fake_sheets = _FakeSheets()
+    db = _make_db()
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    client = _mock_http(recorded)
+
+    svc = ReminderService(
+        settings=_make_settings(reminder_hours_before="1"),
+        db=db,
+        http_client=client,
+        clock=lambda: now,
+        use_scheduler=False,
+        sheets_client=fake_sheets,
+    )
+    assert await svc.process_due_reminders() == 1
+    assert sheet_rows[0]["one_hour_reminder_sent"] == "true"
+    assert fake_sheets.calls == [("LR-RSCH1", None, True)]
+
+    # 2) Real GoogleSheetsClient._update_booking_reminder_columns_sync writes L2="true" for rescheduled row
+    gs_client = GoogleSheetsClient(_make_settings(google_sheet_id="sheet-123"))
+    gs_client._tabs_ready = True
+    mock_service = MagicMock()
+    mock_values = mock_service.spreadsheets.return_value.values.return_value
+    mock_values.get.return_value.execute.return_value = {
+        "values": [["Booking ID"], ["LR-RSCH1"]]
+    }
+    gs_client._service = mock_service
+    ok = gs_client._update_booking_reminder_columns_sync("LR-RSCH1", one_hour_reminder_sent=True)
+    assert ok is True
+    mock_values.update.assert_called_once_with(
+        spreadsheetId="sheet-123",
+        range="Bookings!L2",
+        valueInputOption="RAW",
+        body={"values": [["true"]]},
+    )
+
+    # 3) Sheet update failure logs a clear ERROR (never silently swallowed) and triggers alert
+    class _FailingSheets:
+        async def update_booking_reminder_columns(
+            self,
+            booking_id: str,
+            last_daily_reminder_at: str | None = None,
+            one_hour_reminder_sent: bool | None = None,
+        ) -> bool:
+            raise SheetsAPIError("Sheets API HTTP 500")
+
+    alerts: list[tuple[str, str, str, str, bool]] = []
+
+    async def capture_alert(cat: str, plat: str, cid: str, detail: str, hint: bool) -> None:
+        alerts.append((cat, plat, cid, detail, hint))
+
+    svc_fail = ReminderService(
+        settings=_make_settings(),
+        db=db,
+        http_client=client,
+        clock=lambda: now,
+        alert_callback=capture_alert,
+        use_scheduler=False,
+        sheets_client=_FailingSheets(),
+    )
+    with caplog.at_level(logging.ERROR):
+        updated = await svc_fail._update_sheet_reminder_flags(
+            "LR-RSCH1", one_hour_reminder_sent=True
+        )
+    assert updated is False
+    assert "LR-RSCH1" in caplog.text
+    assert "update_reminder_columns" in caplog.text
+    assert "Sheets API HTTP 500" in caplog.text
+    assert len(alerts) == 1
+    assert alerts[0][0] == "sheets_error"
+
+    await client.aclose()
+    db.dispose()

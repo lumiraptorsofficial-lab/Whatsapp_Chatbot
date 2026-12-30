@@ -19,6 +19,41 @@ logger = logging.getLogger(__name__)
 class MessagingError(RuntimeError):
     """Raised when sending an outbound WhatsApp or Instagram message fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: int | None = None,
+        error_body: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.error_body = error_body
+
+
+def resolve_reminder_template(settings: Settings) -> tuple[str, str]:
+    """Return (template_name, language_code) for WhatsApp reminder templates.
+
+    Prefers WHATSAPP_REMINDER_TEMPLATE_NAME / WHATSAPP_REMINDER_TEMPLATE_LANG
+    when explicitly set; falls back to legacy WA_TPL_BOOKING_REMINDER /
+    WHATSAPP_TEMPLATE_LANG and defaults ('lumiraptors_booking_reminder', 'en').
+    """
+    name = (settings.whatsapp_reminder_template_name or "").strip()
+    if "whatsapp_reminder_template_name" not in settings.model_fields_set:
+        legacy_name = (settings.wa_tpl_booking_reminder or "").strip()
+        if legacy_name:
+            name = legacy_name
+
+    lang = (settings.whatsapp_reminder_template_lang or "").strip()
+    if "whatsapp_reminder_template_lang" not in settings.model_fields_set:
+        legacy_lang = (settings.whatsapp_template_lang or "").strip()
+        if legacy_lang:
+            lang = legacy_lang
+
+    return (name or "lumiraptors_booking_reminder", lang or "en")
+
 
 async def send_whatsapp_text(
     client: httpx.AsyncClient,
@@ -80,8 +115,8 @@ async def send_whatsapp_template(
     client: httpx.AsyncClient,
     settings: Settings,
     to: str,
-    template_name: str,
-    body_parameters: list[str],
+    template_name: str | None = None,
+    body_parameters: list[str] | None = None,
     language_code: str | None = None,
     phone_number_id: str | None = None,
 ) -> dict[str, Any]:
@@ -92,6 +127,14 @@ async def send_whatsapp_template(
         raise MessagingError(
             "WhatsApp credentials missing (WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID)."
         )
+
+    default_tpl_name, default_tpl_lang = resolve_reminder_template(settings)
+    resolved_template_name = (
+        template_name if template_name is not None else default_tpl_name
+    ).strip()
+    resolved_language_code = (
+        language_code if language_code is not None else default_tpl_lang
+    ).strip()
 
     url = (
         f"https://graph.facebook.com/{settings.meta_graph_api_version}"
@@ -117,8 +160,8 @@ async def send_whatsapp_template(
         "to": to,
         "type": "template",
         "template": {
-            "name": template_name.strip(),
-            "language": {"code": (language_code or settings.whatsapp_template_lang).strip()},
+            "name": resolved_template_name,
+            "language": {"code": resolved_language_code},
             "components": components,
         },
     }
@@ -128,24 +171,47 @@ async def send_whatsapp_template(
         response.raise_for_status()
         data = response.json()
         logger.info(
-            "Sent WhatsApp template=%s successfully to=%s", template_name, to
+            "Sent WhatsApp template=%s lang=%s successfully to=%s",
+            resolved_template_name,
+            resolved_language_code,
+            to,
         )
         return data
     except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+        raw_body = exc.response.text[:300]
+        error_code: int | None = None
+        try:
+            err_json = exc.response.json()
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("code") is not None:
+                    error_code = int(err_obj["code"])
+        except (ValueError, TypeError):
+            error_code = None
         logger.error(
-            "WhatsApp template API error status=%s template=%s to=%s body=%s",
-            exc.response.status_code,
-            template_name,
+            "WhatsApp template API error status=%s code=%s template=%s lang=%s to=%s body=%s",
+            status_code,
+            error_code,
+            resolved_template_name,
+            resolved_language_code,
             to,
-            exc.response.text[:300],
+            raw_body,
         )
+        detail = f"WhatsApp template API returned HTTP {status_code}"
+        if error_code is not None:
+            detail += f" (code {error_code})"
         raise MessagingError(
-            f"WhatsApp template API returned HTTP {exc.response.status_code}"
+            detail,
+            status_code=status_code,
+            error_code=error_code,
+            error_body=raw_body,
         ) from exc
     except httpx.HTTPError as exc:
         logger.error(
-            "WhatsApp template network error template=%s to=%s error=%s",
-            template_name,
+            "WhatsApp template network error template=%s lang=%s to=%s error=%s",
+            resolved_template_name,
+            resolved_language_code,
             to,
             type(exc).__name__,
         )

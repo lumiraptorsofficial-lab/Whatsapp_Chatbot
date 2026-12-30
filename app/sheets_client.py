@@ -285,6 +285,11 @@ class GoogleSheetsClient:
                 target_row_idx = idx
                 break
         if target_row_idx is None:
+            logger.error(
+                "Google Sheets reminder flag update failed: booking_id=%s not found in %s tab",
+                normalized_id,
+                BOOKINGS_TAB,
+            )
             return False
 
         if last_daily_reminder_at is not None:
@@ -331,10 +336,18 @@ class GoogleSheetsClient:
         except SheetsAPIError:
             raise
         except HttpError as exc:
-            logger.error("Google Sheets reminder flag update HTTP error status=%s", exc.resp.status)
+            logger.error(
+                "Google Sheets reminder flag update HTTP error booking_id=%s status=%s",
+                booking_id,
+                exc.resp.status,
+            )
             raise SheetsAPIError(f"Sheets API HTTP {exc.resp.status}") from exc
         except Exception as exc:
-            logger.error("Google Sheets reminder flag update error=%s", type(exc).__name__)
+            logger.error(
+                "Google Sheets reminder flag update error booking_id=%s error=%s",
+                booking_id,
+                type(exc).__name__,
+            )
             raise SheetsAPIError(f"Sheets API error: {type(exc).__name__}") from exc
 
     async def upsert_lead_row(

@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from app.booking_rules import normalize_booking_id, validate_phone
@@ -32,6 +32,7 @@ from app.echo_tracker import OutboundEchoTracker
 from app.knowledge import IST
 from app.messaging import (
     MessagingError,
+    resolve_reminder_template,
     send_instagram_text,
     send_whatsapp_template,
     send_whatsapp_text,
@@ -40,6 +41,14 @@ from app.models import BookingDbRecord, ChatSessionRecord, SentReminderRecord
 from app.sheets_client import SheetsAPIError
 
 logger = logging.getLogger(__name__)
+
+TEMPLATE_MISSING_BACKOFF_HOURS = 6.0
+_TEMPLATE_MISSING_ERROR_KEY = "template_missing_132001"
+
+
+def _is_template_missing_error(exc: MessagingError) -> bool:
+    """Return True when Meta reports template missing (HTTP 404 or error code #132001)."""
+    return exc.status_code == 404 or exc.error_code == 132001
 
 # Registered active ReminderService for the top-level picklable APScheduler job.
 _ACTIVE_REMINDER_SERVICE: ReminderService | None = None
@@ -151,7 +160,8 @@ def _template_name_for(settings: Settings, reminder_type: str) -> str:
         return settings.wa_tpl_booking_rescheduled
     if reminder_type == "confirm_cancelled":
         return settings.wa_tpl_booking_cancelled
-    return settings.wa_tpl_booking_reminder
+    tpl_name, _ = resolve_reminder_template(settings)
+    return tpl_name
 
 
 def _parse_sheet_slot_ist(raw: str) -> datetime | None:
@@ -242,6 +252,8 @@ class ReminderService:
         self._final_reminder_hours = min(self._offsets_hours)
         self._repeat_hours = max(0.0, float(settings.reminder_repeat_hours))
         self._sweep_lock = asyncio.Lock()
+        self._template_error_backoff: dict[tuple[str, str], datetime] = {}
+        self._alerted_errors: set[tuple[str, str, str]] = set()
         self._scheduler: AsyncIOScheduler | None = None
         if use_scheduler:
             self._scheduler = AsyncIOScheduler(
@@ -329,6 +341,22 @@ class ReminderService:
             )
             return False
 
+    def _release_send_claim(
+        self,
+        booking_id: str,
+        reminder_type: str,
+        scheduled_for_iso: str,
+    ) -> None:
+        """Delete a failed send claim so retries work after backoff or 24h reopen."""
+        with self._db.session() as sess:
+            sess.execute(
+                delete(SentReminderRecord).where(
+                    SentReminderRecord.booking_id == booking_id,
+                    SentReminderRecord.reminder_type == reminder_type,
+                    SentReminderRecord.scheduled_for_utc == scheduled_for_iso,
+                )
+            )
+
     async def send_booking_notification(
         self,
         booking_id: str,
@@ -407,6 +435,23 @@ class ReminderService:
         if not target_channel:
             return False
 
+        backoff_key = (normalized_id, reminder_type)
+        alert_key = (normalized_id, reminder_type, _TEMPLATE_MISSING_ERROR_KEY)
+        if target_channel == "whatsapp" and delivery_mode == "template":
+            retry_after = self._template_error_backoff.get(backoff_key)
+            if retry_after is not None and now_utc < retry_after:
+                logger.info(
+                    "Skipping reminder during template error backoff booking_id=%s type=%s retry_after=%s",
+                    normalized_id,
+                    reminder_type,
+                    retry_after.isoformat(),
+                )
+                return False
+        else:
+            # Customer reopened the 24h window -> clear template backoff so free-form text sends immediately.
+            self._template_error_backoff.pop(backoff_key, None)
+            self._alerted_errors.discard(alert_key)
+
         if not self._claim_send(
             booking_id=booking_id,
             reminder_type=reminder_type,
@@ -421,6 +466,11 @@ class ReminderService:
             resp: dict[str, Any]
             if target_channel == "whatsapp" and delivery_mode == "template":
                 tpl_name = _template_name_for(self._settings, reminder_type)
+                tpl_lang = (
+                    None
+                    if is_reminder
+                    else self._settings.whatsapp_template_lang
+                )
                 # Positional params match Milestone 1 Utility templates:
                 # {{1}}=name, {{2}}=service, {{3}}=date, {{4}}=time, {{5}}=booking_id
                 resp = await send_whatsapp_template(
@@ -429,6 +479,7 @@ class ReminderService:
                     to=target_recipient,
                     template_name=tpl_name,
                     body_parameters=[name, service, date_str, time_str, booking_id],
+                    language_code=tpl_lang,
                 )
             elif target_channel == "whatsapp":
                 body = _build_freeform_text(
@@ -451,12 +502,47 @@ class ReminderService:
                     body=body,
                 )
 
+            self._template_error_backoff.pop(backoff_key, None)
+            self._alerted_errors.discard(alert_key)
             if self._echo_tracker is not None:
                 self._echo_tracker.record(
                     target_channel, _extract_out_id(target_channel, resp)
                 )
             return True
         except MessagingError as exc:
+            if _is_template_missing_error(exc):
+                # Allow retrying once the backoff expires or the customer reopens the 24h window.
+                self._release_send_claim(booking_id, reminder_type, scheduled_for_iso)
+                retry_after = now_utc + timedelta(hours=TEMPLATE_MISSING_BACKOFF_HOURS)
+                self._template_error_backoff[backoff_key] = retry_after
+                if alert_key not in self._alerted_errors:
+                    self._alerted_errors.add(alert_key)
+                    logger.error(
+                        "ALERT_HOOK category=reminder_error booking_id=%s type=%s backoff_until=%s error=%s",
+                        booking_id,
+                        reminder_type,
+                        retry_after.isoformat(),
+                        exc,
+                    )
+                    if self._alert_callback is not None:
+                        await self._alert_callback(
+                            "reminder_error",
+                            target_channel,
+                            target_recipient,
+                            f"booking_id={booking_id} type={reminder_type} "
+                            f"backoff_hours={TEMPLATE_MISSING_BACKOFF_HOURS:g} error={exc}",
+                            False,
+                        )
+                else:
+                    logger.warning(
+                        "Suppressed duplicate template missing alert booking_id=%s type=%s backoff_until=%s error=%s",
+                        booking_id,
+                        reminder_type,
+                        retry_after.isoformat(),
+                        exc,
+                    )
+                return False
+
             logger.error(
                 "ALERT_HOOK category=reminder_error booking_id=%s type=%s error=%s",
                 booking_id,
@@ -575,21 +661,64 @@ class ReminderService:
         booking_id: str,
         last_daily_reminder_at: str | None = None,
         one_hour_reminder_sent: bool | None = None,
-    ) -> None:
+    ) -> bool:
         if self._sheets is None or not hasattr(self._sheets, "update_booking_reminder_columns"):
-            return
+            return False
         try:
-            await self._sheets.update_booking_reminder_columns(
+            updated = await self._sheets.update_booking_reminder_columns(
                 booking_id=booking_id,
                 last_daily_reminder_at=last_daily_reminder_at,
                 one_hour_reminder_sent=one_hour_reminder_sent,
             )
-        except SheetsAPIError as exc:
-            logger.warning(
-                "ALERT_HOOK category=sheets_error booking_id=%s error=%s",
+            if not updated:
+                logger.error(
+                    "ALERT_HOOK category=sheets_error action=update_reminder_columns "
+                    "booking_id=%s last_daily_reminder_at=%s one_hour_reminder_sent=%s "
+                    "error=row_not_found",
+                    booking_id,
+                    last_daily_reminder_at,
+                    one_hour_reminder_sent,
+                )
+                if self._alert_callback is not None:
+                    await self._alert_callback(
+                        "sheets_error",
+                        "sheets",
+                        booking_id,
+                        f"booking_id={booking_id} reminder column update failed: row not found "
+                        f"(last_daily_reminder_at={last_daily_reminder_at}, "
+                        f"one_hour_reminder_sent={one_hour_reminder_sent})",
+                        False,
+                    )
+                return False
+            logger.info(
+                "Updated Google Sheets reminder columns booking_id=%s "
+                "last_daily_reminder_at=%s one_hour_reminder_sent=%s",
                 booking_id,
+                last_daily_reminder_at,
+                one_hour_reminder_sent,
+            )
+            return True
+        except Exception as exc:
+            logger.error(
+                "ALERT_HOOK category=sheets_error action=update_reminder_columns "
+                "booking_id=%s last_daily_reminder_at=%s one_hour_reminder_sent=%s "
+                "error=%s",
+                booking_id,
+                last_daily_reminder_at,
+                one_hour_reminder_sent,
                 exc,
             )
+            if self._alert_callback is not None:
+                await self._alert_callback(
+                    "sheets_error",
+                    "sheets",
+                    booking_id,
+                    f"booking_id={booking_id} reminder column update failed: {exc} "
+                    f"(last_daily_reminder_at={last_daily_reminder_at}, "
+                    f"one_hour_reminder_sent={one_hour_reminder_sent})",
+                    False,
+                )
+            return False
 
     async def _sync_bookings_from_sheets(self) -> int:
         """Import/sync Bookings tab rows into DB so restarts never drop reminders."""

@@ -62,6 +62,8 @@ class Settings(BaseSettings):
 
     # WhatsApp Utility templates & reminders (Milestone 6)
     whatsapp_template_lang: str = Field(default="en")
+    whatsapp_reminder_template_name: str = Field(default="lumiraptors_booking_reminder")
+    whatsapp_reminder_template_lang: str = Field(default="en")
     wa_tpl_booking_confirmed: str = Field(default="lumiraptors_booking_confirmed")
     wa_tpl_booking_reminder: str = Field(default="lumiraptors_booking_reminder")
     wa_tpl_booking_rescheduled: str = Field(default="lumiraptors_booking_rescheduled")
