@@ -284,7 +284,7 @@ async def test_whatsapp_signature_verification_and_reply(
 
     follow_up = json.loads(recorded[1].content)
     assert follow_up["type"] == "text"
-    assert "I can only help with LumiRaptors services, bookings" in follow_up["text"]["body"]
+    assert "I'm here to assist you regarding LumiRaptors service booking" in follow_up["text"]["body"]
 
     # Logged which secret matched, never its value
     assert "META_APP_SECRET" in caplog.text
@@ -396,7 +396,7 @@ async def test_instagram_tries_both_secrets_and_logs_which_matched(
     assert "1. Website Development" in ig_text
     assert "11. Financial planning & cost advisory" in ig_text
     assert "12. Market expansion & brand" in ig_text
-    assert "\n\nI can only help with LumiRaptors services, bookings" in ig_text
+    assert "\n\nI'm here to assist you regarding LumiRaptors service booking" in ig_text
 
     assert "INSTAGRAM_APP_SECRET" in caplog.text
     assert TEST_IG_SECRET not in caplog.text

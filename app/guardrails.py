@@ -26,7 +26,7 @@ WELCOME_GREETING_BODY = (
     "To begin, tap below 👇 to explore All Services."
 )
 WELCOME_CLOSING_TEXT = (
-    "I can only help with LumiRaptors services, bookings (scheduling, rescheduling, and cancel), "
+    "I'm here to assist you regarding LumiRaptors service booking (scheduling, rescheduling, and cancel), "
     "offers, and support! How can we assist you with your business today?"
 )
 FOLLOW_UP_SERVICES_BODY = (
