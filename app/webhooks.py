@@ -38,6 +38,11 @@ class IncomingEvent:
     app_id: str | None = None
     interactive_id: str | None = None
 
+    @property
+    def normalized_text(self) -> str:
+        """Return message text lowercased and stripped (empty string when absent)."""
+        return (self.text or "").strip().lower()
+
 
 def verify_webhook_signature(
     raw_body: bytes,
@@ -166,20 +171,24 @@ def parse_whatsapp_events(payload: dict[str, Any]) -> list[IncomingEvent]:
                 text_body: str | None = None
                 interactive_id: str | None = None
                 if msg_type == "text":
-                    text_body = (msg.get("text") or {}).get("body")
+                    raw_text = (msg.get("text") or {}).get("body")
+                    text_body = str(raw_text).strip() if raw_text is not None else None
                 elif msg_type == "button":
-                    text_body = (msg.get("button") or {}).get("text")
+                    raw_btn = (msg.get("button") or {}).get("text")
+                    text_body = str(raw_btn).strip() if raw_btn is not None else None
                 elif msg_type == "interactive":
                     interactive = msg.get("interactive") or {}
                     itype = interactive.get("type")
                     if itype == "button_reply":
                         br = interactive.get("button_reply") or {}
-                        interactive_id = str(br.get("id") or "") or None
-                        text_body = br.get("title") or interactive_id
+                        interactive_id = str(br.get("id") or "").strip() or None
+                        btn_title = str(br.get("title") or "").strip()
+                        text_body = btn_title or interactive_id
                     elif itype == "list_reply":
                         lr = interactive.get("list_reply") or {}
-                        interactive_id = str(lr.get("id") or "") or None
-                        text_body = lr.get("title") or interactive_id
+                        interactive_id = str(lr.get("id") or "").strip() or None
+                        list_title = str(lr.get("title") or "").strip()
+                        text_body = list_title or interactive_id
 
                 events.append(
                     IncomingEvent(

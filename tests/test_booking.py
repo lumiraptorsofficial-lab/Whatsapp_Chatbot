@@ -1460,13 +1460,13 @@ async def test_decline_sends_friendly_closing_without_welcome_or_fallback(
         clock=lambda: datetime(2026, 12, 27, 9, 0, tzinfo=IST),
     )
 
-    # Case 1: declining when awaiting_booking_confirmation is active
+    # Case 1: declining when awaiting_booking_confirmation is active -> returns to main menu
     engine.state_store.set_pending_booking(
         "whatsapp", "dec_u1", {"action": "awaiting_booking_confirmation"}
     )
     res1 = await engine.respond("whatsapp", "dec_u1", decline_text)
     assert res1.intent == "decline"
-    assert res1.send_welcome_after is False
+    assert res1.send_welcome_after is True
     assert res1.send_service_menu is False
     assert res1.is_sales_lead is False
     assert expected_lang_snippet in res1.reply.lower()
@@ -1503,3 +1503,212 @@ async def test_decline_sends_friendly_closing_without_welcome_or_fallback(
     assert "hello" not in body
     assert "welcome" not in body
     assert "i can only help" not in body
+
+
+@pytest.mark.asyncio
+async def test_consultation_prompt_sends_yes_no_buttons_and_fixes_confirmation_loop() -> None:
+    import httpx
+    from app.handlers import handle_event
+    from app.webhooks import parse_whatsapp_events
+
+    class _OfferBookingLLM:
+        async def ainvoke(self, messages: list[Any]) -> Any:
+            return type(
+                "Resp",
+                (),
+                {
+                    "content": json.dumps(
+                        {
+                            "reply": (
+                                "Project pricing depends on requirements and is discussed during a call. "
+                                "Would you like to book a consultation?"
+                            ),
+                            "intent": "pricing",
+                            "needs_handover": False,
+                            "language": "en",
+                        }
+                    )
+                },
+            )()
+
+    cal = FakeCalendarClient()
+    svc = _make_service(cal)
+    settings = _make_settings(whatsapp_access_token="wa-tok", whatsapp_phone_number_id="123")
+    engine = BotEngine(
+        settings=settings,
+        llm=_OfferBookingLLM(),
+        booking_service=svc,
+        clock=lambda: datetime(2026, 12, 27, 9, 0, tzinfo=IST),
+    )
+
+    recorded: list[dict[str, Any]] = []
+
+    async def mock_wa(request: httpx.Request) -> httpx.Response:
+        recorded.append(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": f"out.{len(recorded)}"}]})
+
+    def _wa_webhook(msg: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "1",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "metadata": {"phone_number_id": "123"},
+                                "messages": [msg],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_wa)) as client:
+        # 1) Text webhook parses trimmed text + normalized_text property
+        ask_ev = parse_whatsapp_events(
+            _wa_webhook(
+                {
+                    "from": "919876543210",
+                    "id": "wamid.ASK1",
+                    "timestamp": "1",
+                    "type": "text",
+                    "text": {"body": "  How much does a Website cost?  "},
+                }
+            )
+        )[0]
+        assert ask_ev.text == "How much does a Website cost?"
+        assert ask_ev.normalized_text == "how much does a website cost?"
+
+        # Bot sends interactive Yes / No reply buttons on WhatsApp
+        await handle_event(ask_ev, settings=settings, http_client=client, bot_engine=engine)
+        assert len(recorded) == 1
+        assert recorded[0]["type"] == "interactive"
+        assert recorded[0]["interactive"]["type"] == "button"
+        assert "would you like to book a consultation?" in recorded[0]["interactive"]["body"]["text"].lower()
+        assert recorded[0]["interactive"]["action"]["buttons"] == [
+            {"type": "reply", "reply": {"id": "book_yes", "title": "Yes"}},
+            {"type": "reply", "reply": {"id": "book_no", "title": "No"}},
+        ]
+        assert engine.state_store.get_pending_booking("whatsapp", "919876543210") == {
+            "action": "awaiting_booking_confirmation"
+        }
+
+        # 2) Typing "Yes, 3:00 PM works for us." breaks loop, starts booking, and extracts 15:00!
+        loop_ev = parse_whatsapp_events(
+            _wa_webhook(
+                {
+                    "from": "919876543210",
+                    "id": "wamid.YES_TIME",
+                    "timestamp": "2",
+                    "type": "text",
+                    "text": {"body": "Yes, 3:00 PM works for us."},
+                }
+            )
+        )[0]
+        assert loop_ev.normalized_text == "yes, 3:00 pm works for us."
+        await handle_event(loop_ev, settings=settings, http_client=client, bot_engine=engine)
+        assert len(recorded) == 2
+        assert recorded[1]["type"] == "interactive"
+        assert recorded[1]["interactive"]["type"] == "list"
+        assert "which service" in recorded[1]["interactive"]["body"]["text"].lower()
+        assert engine.state_store.get_pending_booking("whatsapp", "919876543210") == {
+            "action": "book",
+            "time": "15:00",
+            "expecting": "service",
+        }
+
+        # Picking service -> date -> skips time prompt straight to Name because 15:00 was extracted!
+        r_svc = await engine.respond("whatsapp", "919876543210", "Website Development")
+        assert "date" in r_svc.reply.lower()
+        r_date = await engine.respond("whatsapp", "919876543210", "28 Dec 2026")
+        assert "name" in r_date.reply.lower()
+
+        # 3) Tapping button_reply id="book_yes" starts booking flow immediately
+        engine.state_store.set_pending_booking(
+            "whatsapp", "919876543211", {"action": "awaiting_booking_confirmation"}
+        )
+        btn_yes = parse_whatsapp_events(
+            _wa_webhook(
+                {
+                    "from": "919876543211",
+                    "id": "wamid.BTN_YES",
+                    "timestamp": "3",
+                    "type": "interactive",
+                    "interactive": {
+                        "type": "button_reply",
+                        "button_reply": {"id": "book_yes", "title": "Yes"},
+                    },
+                }
+            )
+        )[0]
+        assert btn_yes.interactive_id == "book_yes"
+        assert btn_yes.text == "Yes"
+        assert btn_yes.normalized_text == "yes"
+        r_yes = await engine.respond(
+            "whatsapp", "919876543211", btn_yes.text or "", interactive_id=btn_yes.interactive_id
+        )
+        assert r_yes.send_service_menu is True
+        assert "which service" in r_yes.reply.lower()
+
+        # 4) Substring "yes" (not exact) also confirms and extracts time
+        engine.state_store.set_pending_booking(
+            "whatsapp", "919876543212", {"action": "awaiting_booking_confirmation"}
+        )
+        r_sub = await engine.respond("whatsapp", "919876543212", "Actually yes, 4pm works")
+        assert r_sub.send_service_menu is True
+        assert engine.state_store.get_pending_booking("whatsapp", "919876543212") == {
+            "action": "book",
+            "time": "16:00",
+            "expecting": "service",
+        }
+
+        # 5) Tapping button_reply id="book_no" declines and returns to main menu
+        recorded.clear()
+        engine.state_store.set_pending_booking(
+            "whatsapp", "919876543213", {"action": "awaiting_booking_confirmation"}
+        )
+        btn_no = parse_whatsapp_events(
+            _wa_webhook(
+                {
+                    "from": "919876543213",
+                    "id": "wamid.BTN_NO",
+                    "timestamp": "4",
+                    "type": "interactive",
+                    "interactive": {
+                        "type": "button_reply",
+                        "button_reply": {"id": "book_no", "title": "No"},
+                    },
+                }
+            )
+        )[0]
+        assert btn_no.interactive_id == "book_no"
+        assert btn_no.text == "No"
+        await handle_event(btn_no, settings=settings, http_client=client, bot_engine=engine)
+        assert engine.state_store.get_pending_booking("whatsapp", "919876543213") is None
+        assert len(recorded) == 3  # polite decline + All Services main menu + closing text
+        assert "no problem" in recorded[0]["text"]["body"].lower()
+        assert recorded[1]["type"] == "interactive"
+        assert recorded[1]["interactive"]["action"]["button"] == "All Services"
+
+        # 6) Text starting with "no" (including containing "yes" as in "yesterday") declines cleanly
+        engine.state_store.set_pending_booking(
+            "whatsapp", "919876543214", {"action": "awaiting_booking_confirmation"}
+        )
+        r_no_sub = await engine.respond("whatsapp", "919876543214", "No, yesterday didn't work")
+        assert r_no_sub.intent == "decline"
+        assert r_no_sub.send_welcome_after is True
+        assert engine.state_store.get_pending_booking("whatsapp", "919876543214") is None
+
+        # 7) "show my bookings" with no upcoming bookings also sends Yes / No buttons & sets state
+        r_empty = await engine.respond("whatsapp", "919876543215", "show my bookings")
+        assert "would you like to book a consultation?" in r_empty.reply.lower()
+        assert r_empty.reply_buttons == [
+            {"id": "book_yes", "title": "Yes"},
+            {"id": "book_no", "title": "No"},
+        ]
+        assert engine.state_store.get_pending_booking("whatsapp", "919876543215") == {
+            "action": "awaiting_booking_confirmation"
+        }

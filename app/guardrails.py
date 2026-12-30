@@ -66,6 +66,13 @@ WHATSAPP_SERVICE_ROWS: tuple[dict[str, str], ...] = (
 EXIT_BOOKING_ID = "exit_booking"
 EXIT_BUTTON_TITLE = "Exit"
 
+BOOK_YES_ID = "book_yes"
+BOOK_NO_ID = "book_no"
+BOOK_CONFIRM_BUTTONS: tuple[dict[str, str], ...] = (
+    {"id": BOOK_YES_ID, "title": "Yes"},
+    {"id": BOOK_NO_ID, "title": "No"},
+)
+
 WHATSAPP_SERVICE_TITLES_ONLY: tuple[dict[str, str], ...] = (
     *({"id": row["id"], "title": row["title"]} for row in WHATSAPP_SERVICE_ROWS),
     {"id": EXIT_BOOKING_ID, "title": "Exit Booking"},

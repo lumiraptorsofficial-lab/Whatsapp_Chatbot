@@ -28,6 +28,9 @@ from app.booking_service import (
 )
 from app.calendar_client import CalendarAPIError
 from app.guardrails import (
+    BOOK_CONFIRM_BUTTONS,
+    BOOK_NO_ID,
+    BOOK_YES_ID,
     EXIT_BOOKING_ID,
     LanguageCode,
     build_instagram_service_names_prompt,
@@ -638,17 +641,32 @@ async def handle_booking_turn(
         return None
 
     if action == "awaiting_booking_confirmation":
-        if _AFFIRMATIVE_RE.match(user_text):
-            # Immediately start the live booking flow & show names-only service menu!
-            action = "book"
-            pending_state = None
-        elif _NO_RE.match(user_text):
+        normalized_text = (user_text or "").strip().lower()
+        if interactive_id == BOOK_NO_ID:
             return FlowResponse(
                 reply=build_decline_reply(lang),
                 new_pending_state=None,
                 intent="decline",
                 is_sales_lead=False,
-                send_welcome_after=False,
+                send_welcome_after=True,
+            )
+        if (
+            interactive_id == BOOK_YES_ID
+            or normalized_text.startswith("yes")
+            or ("yes" in normalized_text and not normalized_text.startswith("no"))
+            or bool(_AFFIRMATIVE_RE.match(user_text))
+        ):
+            # Immediately start the live booking flow & show names-only service menu
+            # (and extract any service/date/time already included in user_text).
+            action = "book"
+            pending_state = None
+        elif normalized_text.startswith("no") or bool(_NO_RE.match(user_text)):
+            return FlowResponse(
+                reply=build_decline_reply(lang),
+                new_pending_state=None,
+                intent="decline",
+                is_sales_lead=False,
+                send_welcome_after=True,
             )
         else:
             # User asked a different question -> fall back to normal Q&A.
@@ -735,9 +753,12 @@ async def handle_booking_turn(
                         "You don't have any upcoming bookings yet. Would you like to book a consultation?",
                         "Aapki abhi koi upcoming booking nahi hai. Kya aap consultation book karna chahte hain?",
                     ),
-                    new_pending_state=None,
+                    new_pending_state={"action": "awaiting_booking_confirmation"},
                     intent="booking",
                     is_sales_lead=False,
+                    reply_buttons=(
+                        list(BOOK_CONFIRM_BUTTONS) if platform == "whatsapp" else None
+                    ),
                 )
             return FlowResponse(
                 reply=_format_bookings_list(bookings, rules.timezone, lang),

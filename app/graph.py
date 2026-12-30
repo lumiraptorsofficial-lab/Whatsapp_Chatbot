@@ -26,6 +26,7 @@ from app.booking_flow import (
 from app.booking_service import BookingService
 from app.config import Settings
 from app.guardrails import (
+    BOOK_CONFIRM_BUTTONS,
     LanguageCode,
     apply_first_message_disclosure,
     build_abuse_reply,
@@ -695,6 +696,7 @@ class BotEngine:
             )
 
         # Track when the bot asks to book a consultation so replying "yes" starts booking immediately.
+        reply_buttons = state.get("reply_buttons")
         if (
             self._booking_service is not None
             and state.get("blocked_reason") is None
@@ -705,6 +707,8 @@ class BotEngine:
             self._state_store.set_pending_booking(
                 platform, chat_id, {"action": "awaiting_booking_confirmation"}
             )
+            if platform == "whatsapp" and not reply_buttons:
+                reply_buttons = list(BOOK_CONFIRM_BUTTONS)
 
         # Never pause chats or alert Telegram for non-error events (abuse gets one calm reply).
         if state.get("blocked_reason") is None:
@@ -719,7 +723,7 @@ class BotEngine:
             "send_service_menu": bool(state.get("send_service_menu", False)),
             "send_exit_button": bool(state.get("send_exit_button", False)),
             "interactive_menu": state.get("interactive_menu"),
-            "reply_buttons": state.get("reply_buttons"),
+            "reply_buttons": reply_buttons,
         }
 
     async def respond(
